@@ -1,0 +1,157 @@
+# Docker Compose for Vibration Table Marker Tracking System
+version: '3.8'
+
+services:
+  # Main application service
+  vibration-tracker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: development
+    container_name: vibration-tracker-app
+    restart: unless-stopped
+    environment:
+      - DISPLAY=${DISPLAY:-:99}
+      - QT_QPA_PLATFORM=xcb
+      - PYTHONPATH=/app/src
+      - LOG_LEVEL=INFO
+    volumes:
+      - ./data:/app/data
+      - ./calib:/app/calib
+      - ./outputs:/app/outputs
+      - ./logs:/app/logs
+      - ./config.yaml:/app/config.yaml
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    networks:
+      - tracker-network
+    depends_on:
+      - xvfb
+    command: ["python", "main.py", "--window", "preview"]
+
+  # X11 Virtual Framebuffer for GUI support
+  xvfb:
+    image: jlesage/docker-baseimage-gui:ubuntu-22.04
+    container_name: vibration-tracker-xvfb
+    restart: unless-stopped
+    environment:
+      - DISPLAY_WIDTH=1920
+      - DISPLAY_HEIGHT=1080
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    networks:
+      - tracker-network
+    ports:
+      - "5900:5900"  # VNC port
+      - "5800:5800"  # Web interface
+
+  # Jupyter Lab for analysis and development
+  jupyter:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: jupyter
+    container_name: vibration-tracker-jupyter
+    restart: unless-stopped
+    environment:
+      - JUPYTER_ENABLE_LAB=yes
+      - JUPYTER_TOKEN=tracker123
+    volumes:
+      - ./:/app
+      - ./notebooks:/app/notebooks
+      - ./data:/app/data
+      - ./outputs:/app/outputs
+    ports:
+      - "8888:8888"
+    networks:
+      - tracker-network
+
+  # Database for tracking results (optional)
+  postgres:
+    image: postgres:15-alpine
+    container_name: vibration-tracker-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=vibration_tracking
+      - POSTGRES_USER=tracker_user
+      - POSTGRES_PASSWORD=tracker_pass
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - tracker-network
+
+  # Redis for caching and session management
+  redis:
+    image: redis:7-alpine
+    container_name: vibration-tracker-cache
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - tracker-network
+
+  # File server for sharing data
+  file-server:
+    image: nginx:alpine
+    container_name: vibration-tracker-files
+    restart: unless-stopped
+    volumes:
+      - ./outputs:/usr/share/nginx/html/outputs:ro
+      - ./data:/usr/share/nginx/html/data:ro
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8080:80"
+    networks:
+      - tracker-network
+
+  # Monitoring and metrics
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: vibration-tracker-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - tracker-network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: vibration-tracker-grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./docker/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./docker/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - tracker-network
+    depends_on:
+      - prometheus
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+
+networks:
+  tracker-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

@@ -1,0 +1,162 @@
+# Configuration for Vibration Table Marker Tracking System
+# This system tracks black square markers (2cm) inside white square markers (5cm)
+# on vibration table specimens using 3-camera stereo vision
+
+# ========== File Paths ==========
+paths:
+  # Video files from 3 cameras (placeholder paths - replace with actual video files)
+  videos:
+    cam1: "data/cam1.mp4"          # Primary camera view
+    cam2: "data/cam2.mp4"          # Secondary camera view
+    cam3: "data/cam3.mp4"          # Tertiary camera view
+
+  # Output directory for results
+  output_dir: "outputs"
+
+  # Camera calibration files
+  calibration:
+    # Intrinsic camera parameters (K matrix, distortion coefficients)
+    cam1_intrinsics: "calib/cam1_intrinsics.yaml"
+    cam2_intrinsics: "calib/cam2_intrinsics.yaml"
+    cam3_intrinsics: "calib/cam3_intrinsics.yaml"
+
+    # Stereo camera pairs for triangulation (will try in order of preference)
+    stereo_pairs:
+      - [cam1, cam2]              # Primary stereo pair
+      - [cam1, cam3]              # Backup stereo pair
+      - [cam2, cam3]              # Alternative stereo pair
+
+# ========== Frame Processing Range ==========
+frame_range:
+  use_range: true                 # Set to false to process entire video
+  start_frame: 100                # Starting frame number (inclusive)
+  end_frame: 4500                 # Ending frame number (inclusive)
+
+# ========== Camera Synchronization ==========
+sync:
+  method: "offset"                # Synchronization method: "offset" | "audio" | "manual"
+
+  # Frame offsets applied to raw frame indices: adjusted_frame = raw_frame + offset
+  offsets:
+    cam1: 0                       # Reference camera (no offset)
+    cam2: 2                       # cam2 is 2 frames ahead
+    cam3: -1                      # cam3 is 1 frame behind
+
+# ========== Marker Detection Parameters ==========
+marker:
+  # Physical marker dimensions
+  outer_size_cm: 5.0              # White outer square size in cm
+  inner_size_cm: 2.0              # Black inner square size in cm
+
+  # Image binarization settings
+  binarization: "adaptive"        # Thresholding method: "adaptive" | "otsu"
+  adaptive_block_size: 35         # Adaptive threshold block size (odd number)
+  adaptive_C: 5                   # Adaptive threshold constant offset
+
+  # Contour filtering parameters
+  min_area_px: 20                 # Minimum marker area in pixels (very low for distant/tilted markers)
+  max_area_px: 2000               # Maximum marker area in pixels (filter out large noise)
+  aspect_tolerance: 0.4           # Square aspect ratio tolerance (very relaxed for perspective)
+
+  # Inner/outer size ratio validation
+  inner_outer_ratio: 0.40         # Expected ratio (2cm/5cm = 0.4)
+  inner_outer_ratio_tol: 0.45     # Tolerance for ratio validation (very relaxed for tilted markers)
+
+  # Sub-pixel corner refinement
+  refine_subpixel: true           # Enable sub-pixel corner detection
+  subpixel_win: 5                 # Window size for sub-pixel refinement
+
+# ========== Marker Tracking Parameters ==========
+tracking:
+  method: "KLT"                   # Tracking algorithm: "KLT" | "CSRT"
+
+  # KLT (Kanade-Lucas-Tomasi) optical flow parameters
+  klt:
+    win_size: 21                  # Tracking window size
+    max_level: 3                  # Pyramid levels
+    criteria_max_iter: 30         # Maximum iterations
+    criteria_eps: 0.01            # Convergence epsilon
+
+  # Tracking failure handling
+  max_lost_frames: 10             # Maximum frames to interpolate before re-detection
+  reinit_on_drop: true            # Re-initialize tracking when marker is lost
+  show_ids: true                  # Display marker IDs in visualization
+
+# ========== Layer Assignment ==========
+layers:
+  assign: "auto"                  # Assignment method: "auto" | "manual"
+  n_layers: 3                     # Number of structural layers/stories
+  axis: "image_y"                 # Clustering axis: "image_y" | "world_z"
+  manual_mapping: {}              # Manual marker-to-layer mapping: {marker_id: layer_index}
+
+# ========== 3D Triangulation ==========
+triangulation:
+  prefer_pair: ["cam1", "cam2"]   # Preferred stereo pair for triangulation
+  ransac_reproj_thresh_px: 1.5    # RANSAC reprojection error threshold
+  min_views: 2                    # Minimum camera views required for 3D point
+
+# ========== Signal Filtering & Anti-Aliasing ==========
+filtering:
+  # Resampling to higher frequency (band-limited interpolation)
+  resample:
+    enable: true                  # Enable upsampling
+    target_fps: 120.0             # Target sampling rate (should be > video fps)
+    method: "cubic"               # Interpolation method: "linear" | "cubic"
+
+  # Low-pass filtering
+  lowpass:
+    enable: true                  # Enable low-pass filter
+    cutoff_hz: 15.0               # Cutoff frequency (should be < Nyquist/2)
+    order: 4                      # Filter order
+    zero_phase: true              # Use filtfilt for zero-phase filtering
+
+  # Savitzky-Golay smoothing filter (alternative to low-pass)
+  sg:
+    enable: false                 # Enable Savitzky-Golay filter
+    window_length: 21             # Filter window length (odd number)
+    polyorder: 3                  # Polynomial order
+
+  # Outlier detection and removal
+  outlier:
+    zscore_thresh: 3.0            # Z-score threshold for outlier detection
+
+# ========== Derivative Calculation ==========
+derivatives:
+  # Method for calculating velocity and acceleration from displacement
+  method: "bandlimited"           # Method: "central" | "savitzky_golay" | "bandlimited"
+  central_dt_order: 2             # Order for central difference
+
+  # Band-limited differentiation (FFT-based)
+  bandlimited:
+    notch_hz: []                  # Frequency notches to remove aliasing: e.g., [24.0, 36.0]
+    taper: "hann"                 # Window function for FFT: "hann" | "hamming" | "blackman"
+
+# ========== Anti-Aliasing Strategies ==========
+aliasing_mitigation:
+  pre_lowpass: true               # Apply low-pass before differentiation
+  post_lowpass: true              # Apply low-pass after differentiation
+
+  # Harmonic rejection (remove specific frequency bands)
+  harmonic_reject:
+    enable: false                 # Enable harmonic rejection
+    bands_hz: []                  # Frequency bands to reject: [[f1_low, f1_high], [f2_low, f2_high]]
+
+# ========== User Interface Settings ==========
+ui:
+  theme: "light"                  # UI theme: "light" | "dark"
+  show_fps: true                  # Display FPS counter in preview windows
+  windows_scale: 1.0              # UI scaling factor for high-DPI displays
+
+# ========== Export Settings ==========
+export:
+  # CSV export
+  csv: true                       # Export tracking data to CSV
+  csv_filename: "tracks_time_displacement.csv"
+
+  # Plot export
+  plot_png: true                  # Export displacement plots as PNG
+  plot_filename: "displacement_plots.png"
+
+  # Video overlay export
+  overlay_video: true             # Export video with tracking overlay
+  overlay_filename: "tracking_overlay_cam1.mp4"

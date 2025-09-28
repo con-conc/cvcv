@@ -1,0 +1,270 @@
+# Production Docker Compose for Vibration Table Marker Tracking System
+version: '3.8'
+
+services:
+  # Main application (production)
+  vibration-tracker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    image: vibration-tracker:${VERSION:-latest}
+    container_name: vibration-tracker-prod
+    restart: always
+    env_file:
+      - docker/prod.env
+    environment:
+      - QT_QPA_PLATFORM=offscreen  # Headless mode
+    volumes:
+      - ./data:/app/data:ro  # Read-only data
+      - ./calib:/app/calib:ro  # Read-only calibration
+      - prod_outputs:/app/outputs
+      - prod_logs:/app/logs
+    networks:
+      - tracker-prod-network
+    depends_on:
+      - postgres
+      - redis
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 4G
+        reservations:
+          cpus: '1.0'
+          memory: 2G
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:5000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Production database with backup
+  postgres:
+    image: postgres:15-alpine
+    container_name: vibration-tracker-db-prod
+    restart: always
+    environment:
+      - POSTGRES_DB=vibration_tracking
+      - POSTGRES_USER=tracker_user
+      - POSTGRES_PASSWORD_FILE=/run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - prod_postgres_data:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+      - prod_db_backups:/backups
+    networks:
+      - tracker-prod-network
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tracker_user -d vibration_tracking"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Database backup service
+  db-backup:
+    image: postgres:15-alpine
+    container_name: vibration-tracker-backup
+    restart: "no"
+    environment:
+      - POSTGRES_DB=vibration_tracking
+      - POSTGRES_USER=tracker_user
+      - POSTGRES_PASSWORD_FILE=/run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - prod_db_backups:/backups
+    networks:
+      - tracker-prod-network
+    depends_on:
+      - postgres
+    command: >
+      sh -c "
+        while true; do
+          sleep 86400  # 24 hours
+          pg_dump -h postgres -U tracker_user vibration_tracking > /backups/backup_$$(date +%Y%m%d_%H%M%S).sql
+          find /backups -name '*.sql' -mtime +30 -delete  # Keep 30 days
+        done
+      "
+
+  # Production Redis
+  redis:
+    image: redis:7-alpine
+    container_name: vibration-tracker-cache-prod
+    restart: always
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - prod_redis_data:/data
+    networks:
+      - tracker-prod-network
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # Reverse proxy
+  nginx:
+    image: nginx:alpine
+    container_name: vibration-tracker-proxy
+    restart: always
+    volumes:
+      - ./docker/nginx-prod.conf:/etc/nginx/nginx.conf:ro
+      - prod_outputs:/usr/share/nginx/html/outputs:ro
+      - prod_ssl_certs:/etc/nginx/ssl:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      - tracker-prod-network
+    depends_on:
+      - vibration-tracker
+      - file-server
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+
+  # File server for outputs
+  file-server:
+    image: nginx:alpine
+    container_name: vibration-tracker-files-prod
+    restart: always
+    volumes:
+      - prod_outputs:/usr/share/nginx/html/outputs:ro
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - tracker-prod-network
+    deploy:
+      resources:
+        limits:
+          cpus: '0.2'
+          memory: 128M
+
+  # Monitoring stack
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: vibration-tracker-prometheus-prod
+    restart: always
+    volumes:
+      - ./docker/prometheus-prod.yml:/etc/prometheus/prometheus.yml:ro
+      - prod_prometheus_data:/prometheus
+    networks:
+      - tracker-prod-network
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=30d'
+      - '--web.enable-lifecycle'
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: vibration-tracker-grafana-prod
+    restart: always
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD_FILE=/run/secrets/grafana_password
+      - GF_INSTALL_PLUGINS=redis-datasource
+    secrets:
+      - grafana_password
+    volumes:
+      - prod_grafana_data:/var/lib/grafana
+      - ./docker/grafana:/etc/grafana/provisioning:ro
+    networks:
+      - tracker-prod-network
+    depends_on:
+      - prometheus
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  # Log aggregation
+  fluentd:
+    image: fluent/fluentd:v1.16-debian
+    container_name: vibration-tracker-logs
+    restart: always
+    volumes:
+      - ./docker/fluentd.conf:/fluentd/etc/fluent.conf:ro
+      - prod_logs:/var/log/app
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    networks:
+      - tracker-prod-network
+    depends_on:
+      - vibration-tracker
+    deploy:
+      resources:
+        limits:
+          cpus: '0.2'
+          memory: 256M
+
+# Production volumes
+volumes:
+  prod_postgres_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /var/lib/vibration-tracker/postgres
+  prod_redis_data:
+    driver: local
+  prod_outputs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /var/lib/vibration-tracker/outputs
+  prod_logs:
+    driver: local
+  prod_prometheus_data:
+    driver: local
+  prod_grafana_data:
+    driver: local
+  prod_db_backups:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /var/lib/vibration-tracker/backups
+  prod_ssl_certs:
+    driver: local
+
+# Secrets for production
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+  grafana_password:
+    file: ./secrets/grafana_password.txt
+
+networks:
+  tracker-prod-network:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.21.0.0/16
